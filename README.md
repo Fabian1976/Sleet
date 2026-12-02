@@ -143,9 +143,15 @@ In Safari, turn on the Develop menu first: **Settings** > **Advanced** > **Show 
 | `sleet -f` / `sleet -c` | A flat list / changes only |
 | `sleet -a` | Include resolved items |
 | `sleet -i` | An interactive picker with preview (needs fzf) |
-| `sleet INC0012345` | The full ticket, with the last 5 activity entries (`-n 0` for all) |
+| `sleet INC0012345` | The full ticket, with the last 5 activity entries (`-n 0` for all) and a list of its attachments |
+| `sleet INC0012345 --download [DIR]` | Also save the attachments in `DIR` (default: a folder named after the ticket) |
 | `sleet INC0012345 -w` | The ticket in your browser |
-| `sleet -j` | JSON output, combinable with the others |
+| `sleet -j` | JSON output, combinable with the others. A ticket's JSON has an `attachments` list |
+
+Put the ticket number before `--download`: written the other way round, the number is taken as the folder.
+Downloads are only written to disk, never opened or run. Files are saved owner-only, an existing
+file is never overwritten (the new one gets ` (2)`), a name is cut down to a plain file name, and a file
+over 50 MB is listed but skipped.
 
 ### Search tickets
 
