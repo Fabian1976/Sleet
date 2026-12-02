@@ -530,10 +530,11 @@ def api_error(r):
         return clean(r.text[:300])
 
 
-def call(s, method, path, soft=False, **kw):
+def call(s, method, path, soft=False, raw=False, **kw):
     """One API request. Never follows redirects (they lead to the SSO page and would carry the
     token along), turns every failure into a one-line message, and returns the "result".
-    soft=True returns None when the instance refuses or doesn't know the request (optional lookups)."""
+    soft=True returns None when the instance refuses or doesn't know the request (optional lookups).
+    raw=True returns the response itself, for answers that are a file and not JSON."""
     write = method != "GET"
     unsure = "it may or may not have been applied - check the ticket before you retry"
     while True:
@@ -555,6 +556,8 @@ def call(s, method, path, soft=False, **kw):
         if soft:
             return None
         die(f"{r.status_code} - {'not written' if write else 'request refused'}: {api_error(r)}")
+    if raw:
+        return r
     try:
         return r.json()["result"]
     except (ValueError, KeyError, TypeError):
@@ -1194,6 +1197,72 @@ def update(s, a, table, sys_id, num):
         sys.exit(1)
 
 
+ATTACH_FIELDS = ["sys_id", "file_name", "content_type", "size_bytes", "sys_created_on", "sys_created_by"]
+MAX_ATTACHMENT = 50 * 1024 * 1024    # a bigger file is listed but not downloaded
+
+
+def attachments(s, sys_id):
+    """The files attached to a record, oldest first. None when the instance refuses the lookup."""
+    rows = call(s, "GET", "/api/now/attachment", soft=True, params={
+        "sysparm_query": f"table_sys_id={sys_id}^ORDERBYsys_created_on",
+        "sysparm_fields": ",".join(ATTACH_FIELDS),
+        "sysparm_limit": "100",
+    })
+    if not isinstance(rows, list):
+        return None
+    return [{f: clean(r.get(f)) or "" for f in ATTACH_FIELDS} for r in rows]
+
+
+def size_text(n):
+    try:
+        n = float(n)
+    except (TypeError, ValueError):
+        return "?"
+    for unit in ("B", "KB", "MB"):
+        if n < 1024:
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} GB"
+
+
+def safe_file_name(name):
+    """A name that is safe to create: no folders, no leading dots, nothing odd."""
+    name = clean(name or "").replace("\\", "/").rsplit("/", 1)[-1].strip().lstrip(".")
+    return name or "attachment"
+
+
+def free_path(folder, name):
+    """folder/name, or folder/name (2) and so on when that file exists: never overwrites."""
+    base, ext = os.path.splitext(name)
+    path, n = os.path.join(folder, name), 1
+    while os.path.exists(path):
+        n += 1
+        path = os.path.join(folder, f"{base} ({n}){ext}")
+    return path
+
+
+def download(s, files, folder):
+    """Save the attachments in folder (owner-only files). Returns how many were saved.
+    Files are only written, never opened or run."""
+    os.makedirs(folder, exist_ok=True)
+    saved = 0
+    for f in files:
+        name = safe_file_name(f["file_name"])
+        size = int(f["size_bytes"]) if f["size_bytes"].isdigit() else 0
+        if size > MAX_ATTACHMENT:
+            print(f"[sleet] skipped {name}: {size_text(size)} is over the {size_text(MAX_ATTACHMENT)} limit",
+                  file=sys.stderr)
+            continue
+        r = call(s, "GET", f"/api/now/attachment/{quote(f['sys_id'], safe='')}/file", raw=True)
+        path = free_path(folder, name)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            out.write(r.content)
+        print(f"  saved {path}")
+        saved += 1
+    return saved
+
+
 def show(s, a):
     num = a.number.upper()
     hit = get(s, "task", f"number={num}", "sys_id,sys_class_name")
@@ -1208,8 +1277,12 @@ def show(s, a):
         webbrowser.open(record_url({"number": num, "_raw": {"sys_id": sys_id}}, table))
         return
     t = get(s, table, f"sys_id={sys_id}", DETAIL_FIELDS)[0]
+    files = attachments(s, sys_id)
     if a.json:
-        return print(json.dumps(strip([t])[0], indent=2))
+        out = strip([t])[0]
+        if files is not None:
+            out["attachments"] = files
+        return print(json.dumps(out, indent=2))
 
     print(f"{c('1', t['number'])}  {c('2', table)}\n{t['short_description']}\n")
     for f, label in HEADER:
@@ -1218,6 +1291,10 @@ def show(s, a):
     for f, label in BLOCKS:
         if t.get(f, "").strip():
             print(f"\n{c('1', label)}\n{t[f].strip()}")
+    if files:
+        print(f"\n{c('1', 'Attachments')}  {c('2', str(len(files)))}")
+        for f in files:
+            print(f"  {f['file_name']}  {c('2', ' · '.join(x for x in (f['content_type'], size_text(f['size_bytes']), f['sys_created_on']) if x))}")
 
     entries = [e.strip() for e in JOURNAL_SPLIT.split(t.get("comments_and_work_notes", "")) if e.strip()]
     if entries:
@@ -1228,6 +1305,16 @@ def show(s, a):
             print(f"\n  {c('36', head)}")
             for line in body.strip().splitlines():
                 print(f"    {line}")
+
+    if a.download is not None:
+        if files is None:
+            die("could not read the attachments: the instance refused the lookup")
+        folder = a.download or num
+        print(f"\n{c('1', 'Download')}  {c('2', folder)}")
+        if not files:
+            print("  nothing attached")
+        elif not download(s, files, folder):
+            die("no attachment was saved")
 
 
 def main():
@@ -1249,6 +1336,8 @@ def main():
     p.add_argument("-j", "--json", action="store_true", help="JSON output")
     p.add_argument("number", nargs="?", help="ticket number to open, e.g. INC0012345")
     p.add_argument("-w", "--web", action="store_true", help="with a number: open it in the browser")
+    p.add_argument("--download", nargs="?", const="", metavar="DIR",
+                   help="with a number: save its attachments in DIR (default: a folder named after the ticket)")
     p.add_argument("-n", "--notes", type=int, default=5, metavar="N",
                    help="with a number: activity entries to show (0 = all, default 5)")
     q = p.add_argument_group("search (with --search or --query)")
@@ -1310,6 +1399,8 @@ def main():
         p.error("-t/--desc need --new")
     if writing(a) and not (a.number or a.new):
         p.error("write options need a ticket number")
+    if a.download is not None and (not a.number or a.new or writing(a) or a.json or a.web):
+        p.error("--download needs a ticket number and stands alone (no write options, --json or --web)")
     if [a.note, a.comment, a.desc, a.preset and a.preset[1]].count("-") > 1:
         p.error("only one of --note/--comment/--desc/--preset can read stdin")
     if a.browser and not a.refresh_cookie:

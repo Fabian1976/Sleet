@@ -93,8 +93,9 @@ def row(**fields):
 
 class FakeResponse:
 
-    def __init__(self, status=200, result=None, error=None, text=None):
+    def __init__(self, status=200, result=None, error=None, text=None, content=b""):
         self.status_code = status
+        self.content = content
         self._json = {"result": result} if result is not None else {"error": error} if error else None
         self.text = text if text is not None else json.dumps(self._json) if self._json else ""
 
@@ -718,6 +719,144 @@ class ShowTest(ServerTestCase):
     def test_not_found(self):
         self.serve(routes={("GET", "/api/now/table/task"): FakeResponse(result=[])})
         self.assertDies("INC9 not found", self.run_main, "INC9")
+
+
+# --------------------------------------------------------------------------- #
+# attachments
+# --------------------------------------------------------------------------- #
+
+def attached(sys_id, name, size="2048", kind="image/png"):
+    return {"sys_id": sys_id, "file_name": name, "content_type": kind, "size_bytes": size,
+            "sys_created_on": "2026-01-02 03:04:05", "sys_created_by": "alex"}
+
+
+class AttachmentTest(ServerTestCase):
+
+    def setUp(self):
+        super().setUp()
+        self.files = [attached("a1", "screen.png"), attached("a2", "log.txt", "300", "text/plain")]
+        self.routes = {
+            ("GET", "/api/now/table/task"): FakeResponse(result=[row(sys_id="s1", sys_class_name="incident")]),
+            ("GET", "/api/now/table/incident"): FakeResponse(result=[row(number="INC1", short_description="x")]),
+            ("GET", "/api/now/attachment"): FakeResponse(result=self.files),
+            ("GET", "/api/now/attachment/a1/file"): FakeResponse(content=b"PNGDATA"),
+            ("GET", "/api/now/attachment/a2/file"): FakeResponse(content=b"some log"),
+        }
+        self.server = self.serve(routes=self.routes)
+        self.dest = os.path.join(self.dir, "out")
+
+    def test_listed_in_the_ticket_view(self):
+        self.run_main("INC1")
+        self.assertIn("Attachments  2", self.out)
+        self.assertIn("screen.png  image/png · 2.0 KB · 2026-01-02 03:04:05", self.out)
+        self.assertNotIn("alex", self.out)        # the API gives a user id there, not a name
+        self.assertIn("log.txt  text/plain · 300 B", self.out)
+
+    def test_looked_up_by_record_id_oldest_first(self):
+        self.run_main("INC1")
+        call = self.server.api_calls("GET")[-1]
+        self.assertEqual(call["path"], "/api/now/attachment")
+        self.assertEqual(call["params"]["sysparm_query"], "table_sys_id=s1^ORDERBYsys_created_on")
+
+    def test_json_carries_the_list(self):
+        self.run_main("INC1", "-j")
+        out = json.loads(self.out)
+        self.assertEqual([f["file_name"] for f in out["attachments"]], ["screen.png", "log.txt"])
+
+    def test_no_files_no_section(self):
+        self.routes[("GET", "/api/now/attachment")] = FakeResponse(result=[])
+        self.serve(routes=self.routes)
+        self.run_main("INC1")
+        self.assertNotIn("Attachments", self.out)
+        self.run_main("INC1", "-j")
+        self.assertEqual(json.loads(self.out[self.out.index("{"):])["attachments"], [])
+
+    def test_refused_lookup_does_not_break_the_view(self):
+        del self.routes[("GET", "/api/now/attachment")]
+        self.serve(routes=self.routes)
+        self.run_main("INC1")
+        self.assertIn("INC1  incident", self.out)
+        self.assertNotIn("Attachments", self.out)
+
+    def test_download_saves_every_file_owner_only(self):
+        self.run_main("INC1", "--download", self.dest)
+        with open(os.path.join(self.dest, "screen.png"), "rb") as f:
+            self.assertEqual(f.read(), b"PNGDATA")
+        with open(os.path.join(self.dest, "log.txt"), "rb") as f:
+            self.assertEqual(f.read(), b"some log")
+        if os.name == "posix":
+            self.assertEqual(os.stat(os.path.join(self.dest, "screen.png")).st_mode & 0o777, 0o600)
+        self.assertIn("saved " + os.path.join(self.dest, "screen.png"), self.out)
+
+    def test_download_default_folder_is_named_after_the_ticket(self):
+        old = os.getcwd()
+        os.chdir(self.dir)
+        self.addCleanup(os.chdir, old)
+        self.run_main("inc1", "--download")
+        self.assertTrue(os.path.exists(os.path.join(self.dir, "INC1", "screen.png")))
+
+    def test_download_never_overwrites(self):
+        os.makedirs(self.dest)
+        with open(os.path.join(self.dest, "screen.png"), "wb") as f:
+            f.write(b"mine")
+        self.run_main("INC1", "--download", self.dest)
+        with open(os.path.join(self.dest, "screen.png"), "rb") as f:
+            self.assertEqual(f.read(), b"mine")
+        with open(os.path.join(self.dest, "screen (2).png"), "rb") as f:
+            self.assertEqual(f.read(), b"PNGDATA")
+
+    def test_download_keeps_odd_names_inside_the_folder(self):
+        self.files[:] = [attached("a1", "../../evil.txt"), attached("a2", "..\\..\\.hidden")]
+        self.run_main("INC1", "--download", self.dest)
+        self.assertEqual(sorted(os.listdir(self.dest)), ["evil.txt", "hidden"])
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "evil.txt")))
+
+    def test_download_skips_a_file_over_the_limit(self):
+        self.files[0]["size_bytes"] = str(sleet.MAX_ATTACHMENT + 1)
+        self.run_main("INC1", "--download", self.dest)
+        self.assertEqual(os.listdir(self.dest), ["log.txt"])
+        self.assertIn("skipped screen.png", self.err)
+
+    def test_download_with_only_oversized_files_fails(self):
+        self.patch(sleet, "MAX_ATTACHMENT", 10)
+        self.assertDies("no attachment was saved", self.run_main, "INC1", "--download", self.dest)
+
+    def test_download_without_files_says_so(self):
+        self.files.clear()
+        self.run_main("INC1", "--download", self.dest)
+        self.assertIn("nothing attached", self.out)
+
+    def test_download_dies_when_the_lookup_is_refused(self):
+        del self.routes[("GET", "/api/now/attachment")]
+        self.serve(routes=self.routes)
+        self.assertDies("refused the lookup", self.run_main, "INC1", "--download", self.dest)
+
+    def test_download_expired_session_dies_with_the_refresh_hint(self):
+        self.routes[("GET", "/api/now/attachment/a1/file")] = FakeResponse(302)
+        self.serve(routes=self.routes)
+        self.assertDies("session expired", self.run_main, "INC1", "--download", self.dest)
+
+    def test_download_arguments(self):
+        self.assertUsageError("--download needs a ticket number", "--download", self.dest)
+        self.assertUsageError("stands alone", "INC1", "--download", self.dest, "-j")
+        self.assertUsageError("stands alone", "INC1", "--download", self.dest, "-m", "hi")
+
+
+class AttachmentHelpersTest(unittest.TestCase):
+
+    def test_size_text(self):
+        self.assertEqual(sleet.size_text("300"), "300 B")
+        self.assertEqual(sleet.size_text("2048"), "2.0 KB")
+        self.assertEqual(sleet.size_text(5 * 1024 * 1024), "5.0 MB")
+        self.assertEqual(sleet.size_text(3 * 1024 ** 3), "3.0 GB")
+        self.assertEqual(sleet.size_text(""), "?")
+
+    def test_safe_file_name(self):
+        self.assertEqual(sleet.safe_file_name("a/b/c.png"), "c.png")
+        self.assertEqual(sleet.safe_file_name("..\\..\\x.txt"), "x.txt")
+        self.assertEqual(sleet.safe_file_name(".bashrc"), "bashrc")
+        self.assertEqual(sleet.safe_file_name(""), "attachment")
+        self.assertEqual(sleet.safe_file_name("../"), "attachment")
 
 
 # --------------------------------------------------------------------------- #
